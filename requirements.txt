@@ -5,3 +5,5 @@ ddgs
 streamlit
 python-dotenv
 pydantic
+rank-bm25
+pandas

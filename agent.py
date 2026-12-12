@@ -3,6 +3,7 @@ import os
 import re
 import time
 import chromadb
+from rank_bm25 import BM25Okapi
 from dotenv import load_dotenv
 from pydantic import BaseModel
 from openai import OpenAI
@@ -106,7 +107,7 @@ def retrieve_internal(
     top_k: int = 3,
     max_distance: float = DEFAULT_DISTANCE_THRESHOLD,
 ) -> list[dict]:
-    """Pull the closest HR policy chunks from ChromaDB within the distance threshold."""
+    """Hybrid Retrieval: combines ChromaDB vector search + BM25 keyword search via RRF."""
     db_client = chromadb.PersistentClient(path=DB_DIR)
     collection = db_client.get_or_create_collection(name=COLLECTION_NAME)
 
@@ -114,26 +115,80 @@ def retrieve_internal(
     if doc_count == 0:
         return []
 
-    results = collection.query(
-        query_texts=[query],
-        n_results=min(top_k, doc_count),
-    )
+    stopwords = {
+        "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+        "for", "from", "get", "have", "how", "i", "if", "in", "is", "it", "many",
+        "me", "my", "of", "on", "or", "our", "should", "that", "the", "there",
+        "this", "to", "us", "we", "what", "when", "where", "which", "who", "will",
+        "with", "you", "your",
+    }
+
+    def tokenize(text: str) -> list[str]:
+        return [
+            t for t in re.findall(r"[a-z0-9]+", text.lower())
+            if t not in stopwords and len(t) > 1
+        ]
+
+    # Load all indexed chunks so BM25 stays synced with uploads and re-indexing
+    all_data = collection.get(include=["documents", "metadatas"])
+    all_ids = all_data["ids"]
+    all_docs = all_data["documents"]
+    all_metas = all_data["metadatas"]
+    id_to_doc = {cid: (doc, meta) for cid, doc, meta in zip(all_ids, all_docs, all_metas)}
+
+    # 1. Dense Vector Search (semantic meaning via ChromaDB)
+    vec_k = min(max(top_k * 3, 10), doc_count)
+    vec_results = collection.query(query_texts=[query], n_results=vec_k)
+
+    vec_rank = {}
+    vec_dist = {}
+    for rank, (cid, dist) in enumerate(
+        zip(vec_results["ids"][0], vec_results["distances"][0]), start=1
+    ):
+        vec_rank[cid] = rank
+        vec_dist[cid] = dist
+
+    # 2. Sparse Keyword Search (exact terms / policy codes via BM25)
+    bm25_rank = {}
+    tokenized_query = tokenize(query)
+    if tokenized_query:
+        tokenized_corpus = [tokenize(doc) for doc in all_docs]
+        bm25 = BM25Okapi(tokenized_corpus)
+        scores = bm25.get_scores(tokenized_query)
+
+        scored_hits = sorted(
+            [(cid, float(score)) for cid, score in zip(all_ids, scores) if score > 0],
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        for rank, (cid, _) in enumerate(scored_hits[:vec_k], start=1):
+            bm25_rank[cid] = rank
+
+    # 3. Reciprocal Rank Fusion (RRF) to merge vector + keyword rankings
+    rrf_k = 60
+    candidate_ids = {
+        cid for cid, d in vec_dist.items() if d <= max_distance
+    } | set(bm25_rank.keys())
 
     relevant_chunks = []
-    for text, meta, dist in zip(
-        results["documents"][0],
-        results["metadatas"][0],
-        results["distances"][0],
-    ):
-        if dist <= max_distance:
-            relevant_chunks.append({
-                "text": text,
-                "source": meta["source"],
-                "page": meta["page"],
-                "distance": round(dist, 3),
-            })
+    for cid in candidate_ids:
+        rrf_score = 0.0
+        if cid in vec_rank and vec_dist[cid] <= max_distance:
+            rrf_score += 1.0 / (rrf_k + vec_rank[cid])
+        if cid in bm25_rank:
+            rrf_score += 1.0 / (rrf_k + bm25_rank[cid])
 
-    return relevant_chunks
+        doc_text, meta = id_to_doc[cid]
+        relevant_chunks.append({
+            "text": doc_text,
+            "source": meta["source"],
+            "page": meta["page"],
+            "distance": round(vec_dist.get(cid, max_distance), 3),
+            "rrf_score": round(rrf_score, 4),
+        })
+
+    relevant_chunks.sort(key=lambda x: x["rrf_score"], reverse=True)
+    return relevant_chunks[:top_k]
 
 
 def check_sufficiency(
