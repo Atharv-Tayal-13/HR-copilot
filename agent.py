@@ -34,6 +34,7 @@ DEFAULT_CONFIDENCE_THRESHOLD = 70
 
 class SufficiencyCheck(BaseModel):
     sufficient: bool
+    needs_web_search: bool
     reason: str
 
 
@@ -141,33 +142,29 @@ def check_sufficiency(
     query: str,
     chunks: list[dict],
 ) -> tuple[SufficiencyCheck, int, int]:
-    """Checkpoint: judge whether retrieved internal chunks actually answer the query."""
-    if not chunks:
-        return (
-            SufficiencyCheck(
-                sufficient=False,
-                reason="No internal policy chunks matched within the similarity threshold.",
-            ),
-            0,
-            0,
-        )
-
-    context = "\n\n".join(
-        [f"[{c['source']}, Page {c['page']}]: {c['text']}" for c in chunks]
+    """Checkpoint: judge whether internal chunks answer the query, and whether web search is appropriate."""
+    context = (
+        "\n\n".join([f"[{c['source']}, Page {c['page']}]: {c['text']}" for c in chunks])
+        if chunks
+        else "No matching internal policy excerpts found."
     )
-    # Compact, token-optimized prompt to reduce latency and prompt cost
+
     prompt = (
         f"Question: {query}\n\n"
         f"Internal Policy Excerpts:\n{context}\n\n"
-        'Reply ONLY in JSON: {"sufficient": true/false, "reason": "one-sentence reason"}.\n'
-        "Set sufficient=true ONLY if the excerpts directly answer the question. "
-        "Set sufficient=false if incomplete, off-topic, or asking about external laws."
+        'Reply ONLY in JSON: {"sufficient": true/false, "needs_web_search": true/false, "reason": "one-sentence reason"}.\n'
+        "Rules:\n"
+        "1. Set sufficient=true ONLY if the internal excerpts directly answer the question.\n"
+        "2. If sufficient=true, set needs_web_search=false.\n"
+        "3. If sufficient=false:\n"
+        "   - Set needs_web_search=true ONLY if the question is about external/public facts (government labor laws, statutory minimum wage, tax rules, national regulations).\n"
+        "   - Set needs_web_search=false if the question is about an internal company perk, rule, or policy (e.g., company foreign trips, dress code, office perks) that is simply missing from internal documents."
     )
 
     response = client.chat.completions.create(
         model=model_name,
         messages=[
-            {"role": "system", "content": "Strict HR evidence grader. Output JSON only."},
+            {"role": "system", "content": "Strict HR evidence grader and scope router. Output JSON only."},
             {"role": "user", "content": prompt},
         ],
         temperature=0.0,
@@ -182,7 +179,8 @@ def check_sufficiency(
         return (
             SufficiencyCheck(
                 sufficient=False,
-                reason="Grader returned unstructured output; triggering web fallback.",
+                needs_web_search=False,
+                reason="Grader returned unstructured output; abstaining instead of guessing.",
             ),
             p_tok,
             c_tok,
@@ -495,8 +493,9 @@ def run_hr_agent(
     })
 
     # Conditional External Web Search Fallback
+    # Conditional External Web Search Fallback (only for external/public queries)
     web_chunks = []
-    if not grade.sufficient:
+    if not grade.sufficient and grade.needs_web_search:
         t2 = time.time()
         web_chunks = web_search(safe_query, max_results=3)
         trace.append({
@@ -504,6 +503,13 @@ def run_hr_agent(
             "status": "Triggered",
             "time_sec": round(time.time() - t2, 2),
             "details": f"Fetched {len(web_chunks)} external web result(s) via DuckDuckGo.",
+        })
+    elif not grade.sufficient:
+        trace.append({
+            "step": "4b. External Web Search",
+            "status": "Skipped (Internal Scope)",
+            "time_sec": 0.0,
+            "details": "Question is company-specific and absent from HR policies; web search skipped to avoid misleading external results.",
         })
     else:
         trace.append({
