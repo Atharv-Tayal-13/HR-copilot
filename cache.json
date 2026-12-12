@@ -1,0 +1,182 @@
+{
+  "d468e7d405e3148c": {
+    "query": "How much dependents in health insurance",
+    "normalized_query": "how much dependents in health insurance",
+    "model_name": "openrouter/free",
+    "hit_count": 0,
+    "created_at": "2026-12-12T21:36:00",
+    "last_hit_at": null,
+    "result": {
+      "answer": "Up to 3 dependents (spouse and children) are covered under the company's Group Medical Insurance plan. Parents can be added on a co-pay basis during the annual enrollment window in April. [code_of_conduct_and_benefits.txt, Page 1]",
+      "trace": [
+        {
+          "step": "1. Security & Safety Gate",
+          "status": "Passed",
+          "time_sec": 0.004,
+          "details": "Passed prompt-injection, safety, and PII checks (Score: 100/100)."
+        },
+        {
+          "step": "2. Semantic / Query Cache",
+          "status": "Cache Miss",
+          "time_sec": 0.0,
+          "details": "No cached entry found; running full RAG verification pipeline."
+        },
+        {
+          "step": "3. Internal Policy Retrieval",
+          "status": "Completed",
+          "time_sec": 0.57,
+          "details": "Retrieved 3 chunk(s) within distance <= 1.8."
+        },
+        {
+          "step": "4. Evidence Sufficiency Check",
+          "status": "Sufficient",
+          "time_sec": 3.45,
+          "details": "The health insurance excerpt states that up to 3 dependents (spouse and children) are covered, with parents addable on a co-pay basis."
+        },
+        {
+          "step": "4b. External Web Search",
+          "status": "Skipped",
+          "time_sec": 0.0,
+          "details": "Internal HR policies were sufficient; web search skipped to save latency."
+        },
+        {
+          "step": "5. Grounded Answer Generation",
+          "status": "Completed",
+          "time_sec": 2.54,
+          "details": "Generated cited response using Internal Policy via openrouter/free (temperature=0.0)."
+        },
+        {
+          "step": "6. Hallucination & Safety Audit",
+          "status": "Passed",
+          "time_sec": 2.2,
+          "details": "All facts and citation match the source context."
+        }
+      ],
+      "internal_chunks": [
+        {
+          "text": "2. Health Insurance\nAll confirmed full-time employees and up to 3 dependents (spouse and children) are covered under the company's Group Medical Insurance plan of \u20b95,00,000 per annum. Parents can be added on a co-pay basis during the annual enrollment window in April.",
+          "source": "code_of_conduct_and_benefits.txt",
+          "page": 1,
+          "distance": 0.708
+        },
+        {
+          "text": "3. Maternity & Paternity Leave\n- Maternity Leave: 26 weeks of fully paid leave for eligible female employees (up to two surviving children).\n- Paternity Leave: 10 working days of paid leave, which must be availed within 6 months of the child's birth or adoption.",
+          "source": "leave_and_wfh_policy.txt",
+          "page": 1,
+          "distance": 1.44
+        },
+        {
+          "text": "2. Sick Leave\nEmployees get 10 days of paid sick leave per year. If you are out sick for more than 3 consecutive working days, you must upload a registered doctor's medical certificate on the HR portal.",
+          "source": "leave_and_wfh_policy.txt",
+          "page": 1,
+          "distance": 1.505
+        }
+      ],
+      "web_chunks": [],
+      "source_mode": "Internal Policy",
+      "cache_hit": false,
+      "metrics": {
+        "latency_sec": 9.17,
+        "prompt_tokens": 1008,
+        "completion_tokens": 1313,
+        "cost_usd": 0.0,
+        "baseline_cost_usd": 0.01565,
+        "security_score": 100,
+        "confidence_pct": 84,
+        "needs_human_review": false,
+        "hallucination_status": "Passed",
+        "model": "openrouter/free"
+      }
+    }
+  },
+  "77789615a22748be": {
+    "query": "How much dependents in health insurance is there",
+    "normalized_query": "how much dependents in health insurance is there",
+    "model_name": "openrouter/free",
+    "hit_count": 0,
+    "created_at": "2026-12-12T21:37:59",
+    "last_hit_at": null,
+    "result": {
+      "answer": "Up to 3 dependents (spouse and children) are covered under the company's Group Medical Insurance plan [code_of_conduct_and_benefits.txt, Page 1]. Parents can also be added on a co-pay basis during the annual enrollment window in April [code_of_conduct_and_benefits.txt, Page 1].",
+      "trace": [
+        {
+          "step": "1. Security & Safety Gate",
+          "status": "Passed",
+          "time_sec": 0.0,
+          "details": "Passed prompt-injection, safety, and PII checks (Score: 100/100)."
+        },
+        {
+          "step": "2. Semantic / Query Cache",
+          "status": "Cache Miss",
+          "time_sec": 0.001,
+          "details": "No cached entry found; running full RAG verification pipeline."
+        },
+        {
+          "step": "3. Internal Policy Retrieval",
+          "status": "Completed",
+          "time_sec": 0.24,
+          "details": "Retrieved 3 chunk(s) within distance <= 1.8."
+        },
+        {
+          "step": "4. Evidence Sufficiency Check",
+          "status": "Sufficient",
+          "time_sec": 2.06,
+          "details": "The excerpt from code_of_conduct_and_benefits.txt, Page 1 states that all confirmed full-time employees and up to 3 dependents (spouse and children) are covered under the Group Medical Insurance plan."
+        },
+        {
+          "step": "4b. External Web Search",
+          "status": "Skipped",
+          "time_sec": 0.0,
+          "details": "Internal HR policies were sufficient; web search skipped to save latency."
+        },
+        {
+          "step": "5. Grounded Answer Generation",
+          "status": "Completed",
+          "time_sec": 2.8,
+          "details": "Generated cited response using Internal Policy via openrouter/free (temperature=0.0)."
+        },
+        {
+          "step": "6. Hallucination & Safety Audit",
+          "status": "Passed",
+          "time_sec": 83.11,
+          "details": "Draft accurately reflects the source facts and citations."
+        }
+      ],
+      "internal_chunks": [
+        {
+          "text": "2. Health Insurance\nAll confirmed full-time employees and up to 3 dependents (spouse and children) are covered under the company's Group Medical Insurance plan of \u20b95,00,000 per annum. Parents can be added on a co-pay basis during the annual enrollment window in April.",
+          "source": "code_of_conduct_and_benefits.txt",
+          "page": 1,
+          "distance": 0.681
+        },
+        {
+          "text": "3. Maternity & Paternity Leave\n- Maternity Leave: 26 weeks of fully paid leave for eligible female employees (up to two surviving children).\n- Paternity Leave: 10 working days of paid leave, which must be availed within 6 months of the child's birth or adoption.",
+          "source": "leave_and_wfh_policy.txt",
+          "page": 1,
+          "distance": 1.466
+        },
+        {
+          "text": "2. Sick Leave\nEmployees get 10 days of paid sick leave per year. If you are out sick for more than 3 consecutive working days, you must upload a registered doctor's medical certificate on the HR portal.",
+          "source": "leave_and_wfh_policy.txt",
+          "page": 1,
+          "distance": 1.499
+        }
+      ],
+      "web_chunks": [],
+      "source_mode": "Internal Policy",
+      "cache_hit": false,
+      "metrics": {
+        "latency_sec": 88.56,
+        "prompt_tokens": 1011,
+        "completion_tokens": 2240,
+        "cost_usd": 0.0,
+        "baseline_cost_usd": 0.024927,
+        "security_score": 100,
+        "confidence_pct": 85,
+        "needs_human_review": false,
+        "hallucination_status": "Passed",
+        "model": "openrouter/free"
+      }
+    }
+  }
+}

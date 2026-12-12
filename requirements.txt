@@ -1,0 +1,7 @@
+openai
+chromadb
+pypdf
+ddgs
+streamlit
+python-dotenv
+pydantic

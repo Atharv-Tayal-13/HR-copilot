@@ -1,0 +1,16 @@
+# Secrets & environment variables (never push API keys!)
+.env
+
+# Python virtual environments and cache
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Local vector database (rebuilt automatically via ingest.py)
+chroma_db/
+
+# OS / Editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
