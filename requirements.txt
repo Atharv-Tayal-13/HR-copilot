@@ -1,9 +1,13 @@
+langgraph
+langchain-core
+langchain-openai
+langsmith
 openai
 chromadb
+rank-bm25
 pypdf
 ddgs
 streamlit
+pandas
 python-dotenv
 pydantic
-rank-bm25
-pandas

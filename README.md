@@ -1,56 +1,47 @@
-# Enterprise HR Policy Assistant (Responsible Corrective RAG)
+# Enterprise HR Policy Assistant (LangGraph + LangSmith Edition)
 
-An AI-powered HR policy assistant built with **Corrective RAG (CRAG)**, 6-checkpoint verification, security & PII guardrails, query caching, cost/latency telemetry, and a Human-in-the-Loop governance dashboard.
+An Agentic Corrective RAG HR Policy Assistant built with **LangGraph** (stateful conditional workflow orchestration), **LangSmith** (end-to-end LLM & retriever tracing), **Hybrid Retrieval (ChromaDB Vectors + BM25 via RRF)**, **PBKDF2 Authentication & RBAC**, **Security/PII Guardrails**, **Query Caching**, and a **Human-in-the-Loop Governance Dashboard**.
 
-## Architecture & Checkpoints
+## LangGraph Architecture
 
 ```text
-Employee Question
-       |
-       v
-[1. Security & Safety Gate] -----> Prompt injection, policy abuse & PII redaction (0-100 Score)
-       |
-       v
-[2. Query Cache Lookup] ---------> Instant response & $0 cost on verified repeated queries
-       | (Cache Miss)
-       v
-[3. Internal Policy Retrieval] --> Paragraph-chunked ChromaDB search + distance threshold
-       |
-       v
-[4. Evidence Sufficiency Check] -> LLM-as-a-Judge (JSON)
-       |
-       +--- Sufficient -----------------------------+
-       |                                            v
-       +--- Insufficient -> [4b. Web Search] -> [5. Grounded Answer (temp=0.0 + citations)]
-                                                    |
-                                                    v
-                                         [6. Hallucination & Safety Audit]
-                                                    |
-                                                    v
-                              [Confidence Threshold Check -> Auto-Verify or Human Review Queue]
+START
+  └─► security_gate (Checkpoint 1: Injection Block + PII Redaction)
+        ├─[blocked]─► finalize_and_log ─► END
+        └─[safe]────► cache_lookup (Checkpoint 2: cache.json)
+                        ├─[hit]──► finalize_and_log ─► END
+                        └─[miss]─► hybrid_retrieve (Checkpoint 3: BM25 + ChromaDB RRF)
+                                     └─► sufficiency_router (Checkpoint 4: Scope Grader)
+                                           ├─[sufficient]─► skip_web ────► generate_answer ─► hallucination_audit ─► finalize_and_log ─► END
+                                           ├─[web_needed]─► web_fallback ─► generate_answer ─► hallucination_audit ─► finalize_and_log ─► END
+                                           └─[abstain]────► skip_web ────► abstain_no_evidence ────────────────────► finalize_and_log ─► END
 ```
 
-## Covered Responsible AI & Engineering Criteria
-- **Accuracy & Fact Grounding:** Paragraph-aware RAG chunking, inline citations (`[Filename, Page X]` / `[Web: URL]`), and post-generation hallucination auditing.
-- **Cost & Latency Optimization:** Token/cost tracking per request, savings vs baseline comparison, efficient model routing, context isolation, and query caching with JSON import/export.
-- **Security & AI Safety:** Real-time Security Score (0-100), prompt-injection blocking, and automatic PII redaction before external API calls.
-- **Confidence & Thresholds:** Transparent 0-100 confidence score with interactive UI sliders for confidence and vector-distance cutoffs.
-- **Human-in-the-Loop Governance:** Automatic escalation of low-confidence or flagged responses to a dedicated Human Review Queue with Approve/Reject workflows.
-
-## Setup & Run Locally
+## Quick Setup
 
 1. Create a virtual environment and install dependencies:
    ```bash
    python -m venv venv
-   venv\Scripts\activate
+   venv\Scripts\activate        # Windows (or: source venv/bin/activate on Linux/Mac)
    pip install -r requirements.txt
    ```
-2. Copy `.env.example` to `.env` and set your OpenRouter key:
+
+2. Create `.env` from `.env.example` and add your keys:
    ```env
-   OPENROUTER_API_KEY=sk-or-v1-your_key_here
+   OPENROUTER_API_KEY=sk-or-v1-your_openrouter_key_here
+   LANGSMITH_TRACING=true
+   LANGSMITH_API_KEY=lsv2_pt_your_langsmith_key_here
+   LANGSMITH_PROJECT=hr-copilot-langgraph
+   LANGSMITH_ENDPOINT=https://api.smith.langchain.com
    ```
-3. Index HR policies and launch the console:
+   *(Get a free LangSmith API key at https://smith.langchain.com/ -> Settings -> API Keys. The app still runs cleanly in Local Trace mode if `LANGSMITH_API_KEY` is omitted.)*
+
+3. Index policies and run the app:
    ```bash
    python ingest.py
    python -m streamlit run app.py
    ```
+
+## Demo Accounts
+- **HR Admin (`HR_ADMIN`):** `admin` / `admin123` (Full access: Chat, Governance Dashboard, Human Review Queue, Policy Upload, Thresholds)
+- **Employee (`EMPLOYEE`):** `employee` / `emp123` (Chat, Traces, Evidence, Flag for Review)

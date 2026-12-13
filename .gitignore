@@ -1,16 +1,15 @@
-# Secrets & environment variables (never push API keys!)
+# Environment & secrets
 .env
-users.json
-# Python virtual environments and cache
+.streamlit/secrets.toml
+
+# Virtual environments
 venv/
 .venv/
 __pycache__/
 *.pyc
 
-# Local vector database (rebuilt automatically via ingest.py)
+# Local runtime artifacts
 chroma_db/
-
-# OS / Editor clutter
-.DS_Store
-Thumbs.db
-.vscode/
+cache.json
+metrics_log.json
+users.json
