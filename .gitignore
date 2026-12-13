@@ -1,6 +1,6 @@
 # Secrets & environment variables (never push API keys!)
 .env
-
+users.json
 # Python virtual environments and cache
 venv/
 .venv/

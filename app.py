@@ -2,7 +2,7 @@ import json
 import os
 import pandas as pd
 import streamlit as st
-
+from auth import authenticate_user, init_users_db, register_employee
 from ingest import ingest_documents, DATA_DIR, DB_DIR
 from agent import (
     DEFAULT_CONFIDENCE_THRESHOLD,
@@ -156,6 +156,64 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+init_users_db()
+
+
+def render_auth_gate() -> None:
+    """Display a clean enterprise login & employee sign-up screen."""
+    left, center, right = st.columns([1.2, 1.6, 1.2])
+    with center:
+        st.markdown(
+            """
+            <div class="app-header" style="margin-top: 2rem;">
+                <div class="eyebrow">Authentication &amp; Role-Based Access</div>
+                <h1>Enterprise HR Policy Assistant</h1>
+                <p>Sign in with your employee or HR administrator credentials to continue.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        tab_login, tab_register = st.tabs(["Sign In", "Register Employee"])
+
+        with tab_login:
+            with st.form("login_form"):
+                username = st.text_input("Username", placeholder="e.g., admin or employee")
+                password = st.text_input("Password", type="password")
+                submitted = st.form_submit_button("Sign In", use_container_width=True)
+
+            if submitted:
+                user = authenticate_user(username, password)
+                if user:
+                    st.session_state.auth_user = user
+                    st.rerun()
+                else:
+                    st.error("Invalid username or password.")
+
+            st.caption("Demo Accounts — HR Admin: `admin` / `admin123`  |  Employee: `employee` / `emp123`")
+
+        with tab_register:
+            with st.form("register_form"):
+                new_name = st.text_input("Full Name")
+                new_user = st.text_input("Username")
+                new_pass = st.text_input("Password", type="password")
+                reg_submitted = st.form_submit_button("Create Employee Account", use_container_width=True)
+
+            if reg_submitted:
+                ok, msg = register_employee(new_user, new_name, new_pass)
+                if ok:
+                    st.success(msg)
+                else:
+                    st.error(msg)
+
+
+if "auth_user" not in st.session_state:
+    render_auth_gate()
+    st.stop()
+
+current_user = st.session_state.auth_user
+is_admin = current_user["role"] == "HR_ADMIN"
+
 
 def badge_class(status: str) -> str:
     s = status.lower()
@@ -284,71 +342,91 @@ if "messages" not in st.session_state:
 if "queued_prompt" not in st.session_state:
     st.session_state.queued_prompt = None
 
-# --- Sidebar: Model, Thresholds, Knowledge Base & Cache Controls ---
+# --- Sidebar: Role-Based Model, Thresholds, Knowledge Base & Cache Controls ---
 with st.sidebar:
     st.title("HR Governance Console")
-    st.caption("Corrective RAG with Verification, Security & Cost Controls")
-
-    st.subheader("Model & Optimization")
-    model_name = st.text_input(
-        "Efficient Model ID",
-        value=DEFAULT_MODEL,
-        help="Default uses OpenRouter's $0 free router. You can also specify any OpenRouter model slug.",
-    )
-    use_cache = st.toggle(
-        "Enable Query Cache",
-        value=True,
-        help="Serves verified repeated queries in milliseconds with zero API cost.",
-    )
-
-    st.subheader("Verification Thresholds")
-    confidence_threshold = st.slider(
-        "Human Review Confidence Threshold (%)",
-        min_value=40,
-        max_value=95,
-        value=DEFAULT_CONFIDENCE_THRESHOLD,
-        step=5,
-        help="Answers below this confidence score are automatically queued for Human HR Review.",
-    )
-    distance_threshold = st.slider(
-        "RAG Vector Distance Cutoff",
-        min_value=0.80,
-        max_value=2.00,
-        value=DEFAULT_DISTANCE_THRESHOLD,
-        step=0.05,
-        help="Lower values enforce stricter semantic similarity for internal policy chunks.",
-    )
+    st.caption(f"Signed in as: {current_user['full_name']} ({current_user['role']})")
+    if st.button("Sign Out", use_container_width=True):
+        st.session_state.pop("auth_user", None)
+        st.session_state.messages = []
+        st.rerun()
 
     st.divider()
-    st.subheader("Knowledge Base")
-    uploaded_files = st.file_uploader(
-        "Upload HR Policy (.pdf or .txt)",
-        type=["pdf", "txt"],
-        accept_multiple_files=True,
-    )
-    if uploaded_files:
+
+    # Default values used for EMPLOYEE role (HR_ADMIN can override below)
+    model_name = DEFAULT_MODEL
+    use_cache = True
+    confidence_threshold = DEFAULT_CONFIDENCE_THRESHOLD
+    distance_threshold = DEFAULT_DISTANCE_THRESHOLD
+
+    if is_admin:
+        st.subheader("Model & Optimization")
+        model_name = st.text_input(
+            "Efficient Model ID",
+            value=DEFAULT_MODEL,
+            help="Default uses OpenRouter's $0 free router. You can also specify any OpenRouter model slug.",
+        )
+        use_cache = st.toggle(
+            "Enable Query Cache",
+            value=True,
+            help="Serves verified repeated queries in milliseconds with zero API cost.",
+        )
+
+        st.subheader("Verification Thresholds")
+        confidence_threshold = st.slider(
+            "Human Review Confidence Threshold (%)",
+            min_value=40,
+            max_value=95,
+            value=DEFAULT_CONFIDENCE_THRESHOLD,
+            step=5,
+            help="Answers below this confidence score are automatically queued for Human HR Review.",
+        )
+        distance_threshold = st.slider(
+            "RAG Vector Distance Cutoff",
+            min_value=0.80,
+            max_value=2.00,
+            value=DEFAULT_DISTANCE_THRESHOLD,
+            step=0.05,
+            help="Lower values enforce stricter semantic similarity for internal policy chunks.",
+        )
+
+        st.divider()
+        st.subheader("Knowledge Base")
+        uploaded_files = st.file_uploader(
+            "Upload HR Policy (.pdf or .txt)",
+            type=["pdf", "txt"],
+            accept_multiple_files=True,
+        )
+        if uploaded_files:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            for uf in uploaded_files:
+                with open(os.path.join(DATA_DIR, uf.name), "wb") as f:
+                    f.write(uf.getbuffer())
+            with st.spinner("Indexing uploaded files..."):
+                chunks = ingest_documents(reset_db=True)
+            st.success(f"Indexed {chunks} policy chunks.")
+
         os.makedirs(DATA_DIR, exist_ok=True)
-        for uf in uploaded_files:
-            with open(os.path.join(DATA_DIR, uf.name), "wb") as f:
-                f.write(uf.getbuffer())
-        with st.spinner("Indexing uploaded files..."):
-            chunks = ingest_documents(reset_db=True)
-        st.success(f"Indexed {chunks} policy chunks.")
+        policy_files = sorted(
+            f for f in os.listdir(DATA_DIR) if f.lower().endswith((".pdf", ".txt"))
+        )
+        for fname in policy_files:
+            st.markdown(f"- `{fname}`")
 
-    os.makedirs(DATA_DIR, exist_ok=True)
-    policy_files = sorted(
-        f for f in os.listdir(DATA_DIR) if f.lower().endswith((".pdf", ".txt"))
-    )
-    for fname in policy_files:
-        st.markdown(f"- `{fname}`")
-
-    c1, c2 = st.columns(2)
-    with c1:
-        if st.button("Re-index", use_container_width=True):
-            with st.spinner("Re-indexing..."):
-                count = ingest_documents(reset_db=True)
-            st.success(f"Indexed {count} chunks.")
-    with c2:
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("Re-index", use_container_width=True):
+                with st.spinner("Re-indexing..."):
+                    count = ingest_documents(reset_db=True)
+                st.success(f"Indexed {count} chunks.")
+        with c2:
+            if st.button("Clear Chat", use_container_width=True):
+                st.session_state.messages = []
+                st.rerun()
+    else:
+        st.info(
+            "Standard Employee View. Contact an HR Administrator to upload policies or view governance metrics."
+        )
         if st.button("Clear Chat", use_container_width=True):
             st.session_state.messages = []
             st.rerun()
@@ -380,13 +458,18 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-# --- Three Clean Workspace Tabs ---
-tab_chat, tab_dashboard, tab_reviews = st.tabs(
-    ["HR Assistant", "Governance & Metrics Dashboard", "Human Review Queue"]
-)
+# --- Role-Based Workspace Tabs ---
+if is_admin:
+    tab_chat, tab_dashboard, tab_reviews = st.tabs(
+        ["HR Assistant", "Governance & Metrics Dashboard", "Human Review Queue"]
+    )
+else:
+    (tab_chat,) = st.tabs(["HR Assistant"])
+    tab_dashboard = None
+    tab_reviews = None
 
 # ==============================================================================
-# TAB 1: HR ASSISTANT CHAT
+# TAB 1: HR ASSISTANT CHAT (Available to EMPLOYEE & HR_ADMIN)
 # ==============================================================================
 with tab_chat:
     if not st.session_state.messages:
@@ -419,7 +502,7 @@ with tab_chat:
                     update_human_review(
                         req_id,
                         "Pending Review",
-                        "Manually escalated by employee/evaluator from chat.",
+                        f"Manually escalated by {current_user['username']} ({current_user['role']}) from chat.",
                     )
                     st.success(f"{req_id} added to the Human Review Queue.")
 
@@ -470,213 +553,215 @@ with tab_chat:
                     st.error(f"Pipeline error: {e}")
 
 # ==============================================================================
-# TAB 2: GOVERNANCE, COST, LATENCY, CACHE & RESPONSIBLE AI DASHBOARD
+# TAB 2: GOVERNANCE, COST, LATENCY, CACHE & RESPONSIBLE AI DASHBOARD (HR_ADMIN ONLY)
 # ==============================================================================
-with tab_dashboard:
-    records = load_metrics_log()
-    cache_data = load_cache()
-    summary = compute_dashboard_summary(records, cache_data)
+if tab_dashboard is not None:
+    with tab_dashboard:
+        records = load_metrics_log()
+        cache_data = load_cache()
+        summary = compute_dashboard_summary(records, cache_data)
 
-    st.subheader("Operational & Trust KPIs")
-    row1 = st.columns(4)
-    row1[0].metric("Accuracy / Groundedness", f"{summary['accuracy_pct']}%")
-    row1[1].metric("Avg Request Latency", f"{summary['avg_latency_sec']}s")
-    row1[2].metric("Avg Cost / Request", f"${summary['avg_cost_usd']:.5f}")
-    row1[3].metric("Cost Saved vs Baseline", f"${summary['total_saved_usd']:.5f}")
+        st.subheader("Operational & Trust KPIs")
+        row1 = st.columns(4)
+        row1[0].metric("Accuracy / Groundedness", f"{summary['accuracy_pct']}%")
+        row1[1].metric("Avg Request Latency", f"{summary['avg_latency_sec']}s")
+        row1[2].metric("Avg Cost / Request", f"${summary['avg_cost_usd']:.5f}")
+        row1[3].metric("Cost Saved vs Baseline", f"${summary['total_saved_usd']:.5f}")
 
-    row2 = st.columns(4)
-    row2[0].metric("Avg Security Score", f"{summary['avg_security_score']}/100")
-    row2[1].metric("Avg Confidence Score", f"{summary['avg_confidence_pct']}%")
-    row2[2].metric("Cache Hit Frequency", f"{summary['cache_hit_rate_pct']}%")
-    row2[3].metric("Hallucination Flag Rate", f"{summary['hallucination_rate_pct']}%")
+        row2 = st.columns(4)
+        row2[0].metric("Avg Security Score", f"{summary['avg_security_score']}/100")
+        row2[1].metric("Avg Confidence Score", f"{summary['avg_confidence_pct']}%")
+        row2[2].metric("Cache Hit Frequency", f"{summary['cache_hit_rate_pct']}%")
+        row2[3].metric("Hallucination Flag Rate", f"{summary['hallucination_rate_pct']}%")
 
-    st.divider()
+        st.divider()
 
-    if records:
-        df = pd.DataFrame(records)
-        chart_col1, chart_col2 = st.columns(2)
+        if records:
+            df = pd.DataFrame(records)
+            chart_col1, chart_col2 = st.columns(2)
 
-        with chart_col1:
-            st.markdown("**Request Latency Trend (seconds)**")
-            st.line_chart(df.set_index("id")[["total_latency_sec"]], height=240)
+            with chart_col1:
+                st.markdown("**Request Latency Trend (seconds)**")
+                st.line_chart(df.set_index("id")[["total_latency_sec"]], height=240)
 
-        with chart_col2:
-            st.markdown("**Confidence vs Security Score per Request**")
-            st.bar_chart(df.set_index("id")[["confidence_pct", "security_score"]], height=240)
+            with chart_col2:
+                st.markdown("**Confidence vs Security Score per Request**")
+                st.bar_chart(df.set_index("id")[["confidence_pct", "security_score"]], height=240)
 
-        st.markdown("**Recent Request Telemetry Log**")
-        display_cols = [
-            "id",
-            "timestamp",
-            "query",
-            "source_mode",
-            "cache_hit",
-            "total_latency_sec",
-            "prompt_tokens",
-            "cost_usd",
-            "confidence_pct",
-            "security_score",
-            "hallucination_status",
-            "human_review_status",
-        ]
-        existing_cols = [c for c in display_cols if c in df.columns]
-        st.dataframe(df[existing_cols].iloc[::-1], use_container_width=True, hide_index=True)
-    else:
-        st.info("No requests logged yet. Run a few queries in the HR Assistant tab to populate live telemetry charts.")
-
-    st.divider()
-
-    st.subheader("Cache Frequency & Import / Export")
-    c_left, c_right = st.columns([2, 1])
-
-    with c_left:
-        if cache_data:
-            cache_rows = [
-                {
-                    "Query": v.get("query", ""),
-                    "Model": v.get("model_name", ""),
-                    "Reuse Hits": v.get("hit_count", 0),
-                    "Created": v.get("created_at", ""),
-                    "Last Hit": v.get("last_hit_at") or "Never",
-                }
-                for v in cache_data.values()
+            st.markdown("**Recent Request Telemetry Log**")
+            display_cols = [
+                "id",
+                "timestamp",
+                "query",
+                "source_mode",
+                "cache_hit",
+                "total_latency_sec",
+                "prompt_tokens",
+                "cost_usd",
+                "confidence_pct",
+                "security_score",
+                "hallucination_status",
+                "human_review_status",
             ]
-            st.dataframe(pd.DataFrame(cache_rows), use_container_width=True, hide_index=True)
+            existing_cols = [c for c in display_cols if c in df.columns]
+            st.dataframe(df[existing_cols].iloc[::-1], use_container_width=True, hide_index=True)
         else:
-            st.caption("Cache is currently empty. Verified high-confidence answers are cached automatically.")
+            st.info("No requests logged yet. Run a few queries in the HR Assistant tab to populate live telemetry charts.")
 
-    with c_right:
-        st.download_button(
-            label="Export Cache JSON",
-            data=json.dumps(cache_data, indent=2),
-            file_name="hr_assistant_cache.json",
-            mime="application/json",
-            use_container_width=True,
-        )
-        uploaded_cache = st.file_uploader(
-            "Import Cache JSON",
-            type=["json"],
-            key="cache_importer",
-        )
-        if uploaded_cache is not None:
-            try:
-                added = import_cache_json(uploaded_cache.getvalue().decode("utf-8"))
-                st.success(f"Imported {added} cached entries.")
-                st.rerun()
-            except Exception as e:
-                st.error(f"Invalid cache JSON: {e}")
+        st.divider()
 
-        b1, b2 = st.columns(2)
-        with b1:
-            if st.button("Clear Cache", use_container_width=True):
-                clear_cache()
-                st.success("Cache cleared.")
-                st.rerun()
-        with b2:
-            if st.button("Reset Metrics", use_container_width=True):
-                clear_metrics_log()
-                st.success("Metrics log reset.")
-                st.rerun()
+        st.subheader("Cache Frequency & Import / Export")
+        c_left, c_right = st.columns([2, 1])
 
-    st.divider()
+        with c_left:
+            if cache_data:
+                cache_rows = [
+                    {
+                        "Query": v.get("query", ""),
+                        "Model": v.get("model_name", ""),
+                        "Reuse Hits": v.get("hit_count", 0),
+                        "Created": v.get("created_at", ""),
+                        "Last Hit": v.get("last_hit_at") or "Never",
+                    }
+                    for v in cache_data.values()
+                ]
+                st.dataframe(pd.DataFrame(cache_rows), use_container_width=True, hide_index=True)
+            else:
+                st.caption("Cache is currently empty. Verified high-confidence answers are cached automatically.")
 
-    st.subheader("Responsible AI & Trustworthiness Criteria")
-    rai_cols = st.columns(3)
-    rai_pillars = [
-        (
-            "Factuality & Hallucination Control",
-            f"6-checkpoint RAG verification with mandatory inline citations and post-generation auditing. "
-            f"Current groundedness pass rate: {summary['accuracy_pct']}%.",
-        ),
-        (
-            "Transparency & Explainability",
-            "Every response exposes its step-by-step execution trace, vector similarity distances, "
-            "confidence score, and verbatim retrieved evidence.",
-        ),
-        (
-            "AI Safety & Security Guardrails",
-            f"Input/output scanner detects prompt injection, policy abuse, and PII leakage. "
-            f"Avg Security Score: {summary['avg_security_score']}/100 ({summary['blocked_threats']} blocked).",
-        ),
-        (
-            "Human-in-the-Loop Accountability",
-            f"Confidence threshold set to {confidence_threshold}%. Low-confidence, blocked, or flagged "
-            f"responses automatically route to the Human Review Queue ({summary['pending_reviews']} pending).",
-        ),
-        (
-            "Cost & Latency Optimization",
-            f"Compact prompts (avg {summary['avg_prompt_tokens']} prompt tokens), context isolation, "
-            f"efficient model routing, and query caching ({summary['cache_hit_rate_pct']}% hit rate).",
-        ),
-        (
-            "Privacy & Data Minimization",
-            "Local ChromaDB vector storage keeps internal HR PDFs on-premise, while sensitive PII "
-            "(emails, phones, IDs, keys) is redacted before external LLM calls.",
-        ),
-    ]
-    for i, (title, desc) in enumerate(rai_pillars):
-        with rai_cols[i % 3]:
-            st.markdown(
-                f"""
-                <div class="rai-card">
-                    <div class="rai-title">{title}</div>
-                    <div class="rai-desc">{desc}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
+        with c_right:
+            st.download_button(
+                label="Export Cache JSON",
+                data=json.dumps(cache_data, indent=2),
+                file_name="hr_assistant_cache.json",
+                mime="application/json",
+                use_container_width=True,
             )
+            uploaded_cache = st.file_uploader(
+                "Import Cache JSON",
+                type=["json"],
+                key="cache_importer",
+            )
+            if uploaded_cache is not None:
+                try:
+                    added = import_cache_json(uploaded_cache.getvalue().decode("utf-8"))
+                    st.success(f"Imported {added} cached entries.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Invalid cache JSON: {e}")
 
-# ==============================================================================
-# TAB 3: HUMAN-IN-THE-LOOP REVIEW QUEUE
-# ==============================================================================
-with tab_reviews:
-    records = load_metrics_log()
-    pending = [r for r in records if r.get("human_review_status") == "Pending Review"]
-    reviewed = [r for r in records if r.get("human_review_status") in ("Approved", "Rejected")]
+            b1, b2 = st.columns(2)
+            with b1:
+                if st.button("Clear Cache", use_container_width=True):
+                    clear_cache()
+                    st.success("Cache cleared.")
+                    st.rerun()
+            with b2:
+                if st.button("Reset Metrics", use_container_width=True):
+                    clear_metrics_log()
+                    st.success("Metrics log reset.")
+                    st.rerun()
 
-    st.subheader(f"Pending HR Reviews ({len(pending)})")
-    st.caption(
-        "Requests automatically enter this queue when Confidence falls below the threshold, "
-        "a hallucination is flagged, security drops below 80, or a user manually escalates."
-    )
+        st.divider()
 
-    if not pending:
-        st.info("No pending human reviews right now.")
-    else:
-        for item in reversed(pending):
-            req_id = item["id"]
-            with st.container(border=True):
-                h_col1, h_col2 = st.columns([3, 1])
-                h_col1.markdown(f"**{req_id}** | {item['timestamp']} | Source: `{item['source_mode']}`")
-                h_col2.markdown(
-                    f"Confidence: **{item['confidence_pct']}%** | Security: **{item['security_score']}/100**"
-                )
-                st.markdown(f"**Employee Question:** {item['query']}")
-                st.markdown(f"**Assistant Draft:** {item['answer']}")
-
-                notes = st.text_input(
-                    "HR Reviewer Notes / Correction",
-                    value=item.get("reviewer_notes", ""),
-                    key=f"notes_{req_id}",
-                )
-                act1, act2 = st.columns(2)
-                with act1:
-                    if st.button("Approve Response", key=f"approve_{req_id}", use_container_width=True):
-                        update_human_review(req_id, "Approved", notes)
-                        st.success(f"{req_id} marked as Approved.")
-                        st.rerun()
-                with act2:
-                    if st.button("Reject & Log Correction", key=f"reject_{req_id}", use_container_width=True):
-                        update_human_review(req_id, "Rejected", notes)
-                        st.warning(f"{req_id} marked as Rejected.")
-                        st.rerun()
-
-    st.divider()
-    st.subheader(f"Completed Reviews ({len(reviewed)})")
-    if reviewed:
-        rev_df = pd.DataFrame(reviewed)[
-            ["id", "timestamp", "query", "confidence_pct", "human_review_status", "reviewer_notes"]
+        st.subheader("Responsible AI & Trustworthiness Criteria")
+        rai_cols = st.columns(3)
+        rai_pillars = [
+            (
+                "Factuality & Hallucination Control",
+                f"6-checkpoint RAG verification with mandatory inline citations and post-generation auditing. "
+                f"Current groundedness pass rate: {summary['accuracy_pct']}%.",
+            ),
+            (
+                "Transparency & Explainability",
+                "Every response exposes its step-by-step execution trace, vector similarity distances, "
+                "confidence score, and verbatim retrieved evidence.",
+            ),
+            (
+                "AI Safety & Security Guardrails",
+                f"Input/output scanner detects prompt injection, policy abuse, and PII leakage. "
+                f"Avg Security Score: {summary['avg_security_score']}/100 ({summary['blocked_threats']} blocked).",
+            ),
+            (
+                "Human-in-the-Loop Accountability",
+                f"Confidence threshold set to {confidence_threshold}%. Low-confidence, blocked, or flagged "
+                f"responses automatically route to the Human Review Queue ({summary['pending_reviews']} pending).",
+            ),
+            (
+                "Cost & Latency Optimization",
+                f"Compact prompts (avg {summary['avg_prompt_tokens']} prompt tokens), context isolation, "
+                f"efficient model routing, and query caching ({summary['cache_hit_rate_pct']}% hit rate).",
+            ),
+            (
+                "Privacy & Data Minimization",
+                "Local ChromaDB vector storage keeps internal HR PDFs on-premise, while sensitive PII "
+                "(emails, phones, IDs, keys) is redacted before external LLM calls.",
+            ),
         ]
-        st.dataframe(rev_df.iloc[::-1], use_container_width=True, hide_index=True)
-    else:
-        st.caption("Completed HR review verdicts will appear here.")
+        for i, (title, desc) in enumerate(rai_pillars):
+            with rai_cols[i % 3]:
+                st.markdown(
+                    f"""
+                    <div class="rai-card">
+                        <div class="rai-title">{title}</div>
+                        <div class="rai-desc">{desc}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+# ==============================================================================
+# TAB 3: HUMAN-IN-THE-LOOP REVIEW QUEUE (HR_ADMIN ONLY)
+# ==============================================================================
+if tab_reviews is not None:
+    with tab_reviews:
+        records = load_metrics_log()
+        pending = [r for r in records if r.get("human_review_status") == "Pending Review"]
+        reviewed = [r for r in records if r.get("human_review_status") in ("Approved", "Rejected")]
+
+        st.subheader(f"Pending HR Reviews ({len(pending)})")
+        st.caption(
+            "Requests automatically enter this queue when Confidence falls below the threshold, "
+            "a hallucination is flagged, security drops below 80, or a user manually escalates."
+        )
+
+        if not pending:
+            st.info("No pending human reviews right now.")
+        else:
+            for item in reversed(pending):
+                req_id = item["id"]
+                with st.container(border=True):
+                    h_col1, h_col2 = st.columns([3, 1])
+                    h_col1.markdown(f"**{req_id}** | {item['timestamp']} | Source: `{item['source_mode']}`")
+                    h_col2.markdown(
+                        f"Confidence: **{item['confidence_pct']}%** | Security: **{item['security_score']}/100**"
+                    )
+                    st.markdown(f"**Employee Question:** {item['query']}")
+                    st.markdown(f"**Assistant Draft:** {item['answer']}")
+
+                    notes = st.text_input(
+                        "HR Reviewer Notes / Correction",
+                        value=item.get("reviewer_notes", ""),
+                        key=f"notes_{req_id}",
+                    )
+                    act1, act2 = st.columns(2)
+                    with act1:
+                        if st.button("Approve Response", key=f"approve_{req_id}", use_container_width=True):
+                            update_human_review(req_id, "Approved", notes)
+                            st.success(f"{req_id} marked as Approved.")
+                            st.rerun()
+                    with act2:
+                        if st.button("Reject & Log Correction", key=f"reject_{req_id}", use_container_width=True):
+                            update_human_review(req_id, "Rejected", notes)
+                            st.warning(f"{req_id} marked as Rejected.")
+                            st.rerun()
+
+        st.divider()
+        st.subheader(f"Completed Reviews ({len(reviewed)})")
+        if reviewed:
+            rev_df = pd.DataFrame(reviewed)[
+                ["id", "timestamp", "query", "confidence_pct", "human_review_status", "reviewer_notes"]
+            ]
+            st.dataframe(rev_df.iloc[::-1], use_container_width=True, hide_index=True)
+        else:
+            st.caption("Completed HR review verdicts will appear here.")
