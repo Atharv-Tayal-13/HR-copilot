@@ -21,6 +21,16 @@ from metrics import (
     load_metrics_log,
     update_human_review,
 )
+from settings import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    MAX_CHUNK_SIZE,
+    MIN_CHUNK_OVERLAP,
+    MIN_CHUNK_SIZE,
+    ChunkingConfigError,
+    load_settings,
+    resolve_chunking_settings,
+)
 
 st.set_page_config(
     page_title="HR Policy Assistant | LangGraph & LangSmith Console",
@@ -153,6 +163,7 @@ st.markdown(
 )
 
 init_users_db()
+app_settings = load_settings(fallback_on_invalid=True)
 
 
 def render_auth_gate() -> None:
@@ -219,7 +230,7 @@ def badge_class(status: str) -> str:
         return "badge-blue"
     if any(k in s for k in ("insufficient", "abstained", "pending", "miss")):
         return "badge-amber"
-    if any(k in s for k in ("flag", "block", "reject")):
+    if any(k in s for k in ("flag", "block", "reject", "fail", "error")):
         return "badge-red"
     return "badge-gray"
 
@@ -242,6 +253,8 @@ def render_telemetry_strip(metrics: dict, confidence_threshold: int) -> None:
     hal = metrics.get("hallucination_status", "Passed")
     review_tag = "Queued for HR Review" if metrics.get("needs_human_review") else "Auto-Verified"
     ls_tag = "LangSmith: Synced" if metrics.get("langsmith_enabled") else "LangSmith: Local Only"
+    c_size = metrics.get("chunk_size", DEFAULT_CHUNK_SIZE)
+    c_overlap = metrics.get("chunk_overlap", DEFAULT_CHUNK_OVERLAP)
 
     st.markdown(
         f"""
@@ -251,12 +264,20 @@ def render_telemetry_strip(metrics: dict, confidence_threshold: int) -> None:
             <span class="telemetry-pill"><strong>Latency:</strong> {lat}s</span>
             <span class="telemetry-pill"><strong>Cost:</strong> ${cost:.5f} ({tokens} tok)</span>
             <span class="telemetry-pill"><strong>RAG Audit:</strong> {hal}</span>
+            <span class="telemetry-pill"><strong>Chunking:</strong> {c_size}/{c_overlap}</span>
             <span class="telemetry-pill"><strong>Governance:</strong> {review_tag}</span>
             <span class="telemetry-pill"><strong>Tracing:</strong> {ls_tag}</span>
         </div>
         """,
         unsafe_allow_html=True,
     )
+
+
+def render_citations(citations: list) -> None:
+    if citations:
+        labels = "  |  ".join(c.get("label", "") for c in citations if c.get("label"))
+        if labels:
+            st.caption(f"Citations: {labels}")
 
 
 def render_trace_and_evidence(
@@ -332,7 +353,11 @@ def render_trace_and_evidence(
 
 if not os.path.exists(DB_DIR):
     with st.spinner("Indexing HR policy documents..."):
-        ingest_documents(reset_db=True)
+        ingest_documents(
+            reset_db=True,
+            chunk_size=app_settings.chunk_size,
+            chunk_overlap=app_settings.chunk_overlap,
+        )
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -355,16 +380,23 @@ with st.sidebar:
 
     st.divider()
 
-    model_name = DEFAULT_MODEL
+    model_name = app_settings.model_name
     use_cache = True
-    confidence_threshold = DEFAULT_CONFIDENCE_THRESHOLD
-    distance_threshold = DEFAULT_DISTANCE_THRESHOLD
+    confidence_threshold = app_settings.confidence_threshold
+    distance_threshold = app_settings.distance_threshold
+    chunk_size = app_settings.chunk_size
+    chunk_overlap = app_settings.chunk_overlap
+    chunking_valid = True
 
     if is_admin:
+        if app_settings.config_warnings:
+            for warn in app_settings.config_warnings:
+                st.warning(warn)
+
         st.subheader("Model & Optimization")
         model_name = st.text_input(
             "Efficient Model ID",
-            value=DEFAULT_MODEL,
+            value=app_settings.model_name,
             help="Default uses OpenRouter's $0 free router via LangChain ChatOpenAI.",
         )
         use_cache = st.toggle(
@@ -372,6 +404,37 @@ with st.sidebar:
             value=True,
             help="Serves verified repeated queries in milliseconds with zero API cost.",
         )
+
+        st.subheader("Chunking Settings (Defaults: 900 / 120)")
+        chunk_size = int(
+            st.number_input(
+                "Chunk Size (chars)",
+                min_value=MIN_CHUNK_SIZE,
+                max_value=MAX_CHUNK_SIZE,
+                value=app_settings.chunk_size,
+                step=50,
+                help=f"Configured via CHUNK_SIZE env var (default {DEFAULT_CHUNK_SIZE}).",
+            )
+        )
+        chunk_overlap = int(
+            st.number_input(
+                "Chunk Overlap (chars)",
+                min_value=MIN_CHUNK_OVERLAP,
+                max_value=MAX_CHUNK_SIZE - 1,
+                value=app_settings.chunk_overlap,
+                step=10,
+                help=f"Configured via CHUNK_OVERLAP env var (default {DEFAULT_CHUNK_OVERLAP}); must be < Chunk Size.",
+            )
+        )
+        try:
+            resolve_chunking_settings(
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+                fallback_on_invalid=False,
+            )
+        except ChunkingConfigError as cfg_err:
+            chunking_valid = False
+            st.error(str(cfg_err))
 
         st.subheader("Verification Thresholds")
         confidence_threshold = st.slider(
@@ -397,13 +460,21 @@ with st.sidebar:
             accept_multiple_files=True,
         )
         if uploaded_files:
-            os.makedirs(DATA_DIR, exist_ok=True)
-            for uf in uploaded_files:
-                with open(os.path.join(DATA_DIR, uf.name), "wb") as f:
-                    f.write(uf.getbuffer())
-            with st.spinner("Indexing uploaded files..."):
-                chunks = ingest_documents(reset_db=True)
-            st.success(f"Indexed {chunks} policy chunks.")
+            if not chunking_valid:
+                st.error("Fix Chunking Settings before indexing uploaded files.")
+            else:
+                os.makedirs(DATA_DIR, exist_ok=True)
+                for uf in uploaded_files:
+                    with open(os.path.join(DATA_DIR, uf.name), "wb") as f:
+                        f.write(uf.getbuffer())
+                with st.spinner(f"Indexing with chunk_size={chunk_size}, overlap={chunk_overlap}..."):
+                    chunks = ingest_documents(
+                        reset_db=True,
+                        chunk_size=chunk_size,
+                        chunk_overlap=chunk_overlap,
+                    )
+                    clear_cache()
+                st.success(f"Indexed {chunks} policy chunks ({chunk_size}/{chunk_overlap}).")
 
         os.makedirs(DATA_DIR, exist_ok=True)
         policy_files = sorted(
@@ -414,10 +485,18 @@ with st.sidebar:
 
         c1, c2 = st.columns(2)
         with c1:
-            if st.button("Re-index", use_container_width=True):
-                with st.spinner("Re-indexing..."):
-                    count = ingest_documents(reset_db=True)
-                st.success(f"Indexed {count} chunks.")
+            if st.button("Re-index", use_container_width=True, disabled=not chunking_valid):
+                try:
+                    with st.spinner(f"Re-indexing ({chunk_size}/{chunk_overlap})..."):
+                        count = ingest_documents(
+                            reset_db=True,
+                            chunk_size=chunk_size,
+                            chunk_overlap=chunk_overlap,
+                        )
+                        clear_cache()
+                    st.success(f"Indexed {count} chunks ({chunk_size}/{chunk_overlap}).")
+                except ChunkingConfigError as cfg_err:
+                    st.error(str(cfg_err))
         with c2:
             if st.button("Clear Chat", use_container_width=True):
                 st.session_state.messages = []
@@ -426,6 +505,7 @@ with st.sidebar:
         st.info(
             "Standard Employee View. Contact an HR Administrator to upload policies or access governance metrics."
         )
+        st.caption(f"Active Chunking: {chunk_size} chars / {chunk_overlap} overlap")
         if st.button("Clear Chat", use_container_width=True):
             st.session_state.messages = []
             st.rerun()
@@ -433,6 +513,7 @@ with st.sidebar:
     st.divider()
     st.subheader("Test Scenarios")
     demo_queries = [
+        ("Greeting Check", "Hello!"),
         ("Internal Policy Lookup", "How many dependents are covered in health insurance?"),
         ("Exact Figure (BM25 + RRF)", "What is the INR 15,000 stipend for?"),
         ("External Web Fallback", "What is the current statutory minimum wage in Delhi?"),
@@ -450,8 +531,8 @@ st.markdown(
         <div class="eyebrow">LangGraph Orchestration &amp; LangSmith Observability</div>
         <h1>Enterprise HR Policy Assistant</h1>
         <p>
-            Stateful 6-checkpoint Corrective RAG with Hybrid Retrieval (BM25 + Vectors), Scope Routing,
-            Hallucination Auditing, Security Guardrails, Query Caching, and Human-in-the-Loop Governance.
+            Stateful 6-checkpoint Corrective RAG with Configurable Chunking (900/120), Hybrid Retrieval (BM25 + Vectors),
+            Scope Routing, Hallucination Auditing, Security Guardrails, Query Caching, and HITL Governance.
         </p>
     </div>
     """,
@@ -482,11 +563,16 @@ with tab_chat:
         with st.chat_message(msg["role"]):
             if msg["role"] == "assistant":
                 st.caption(
-                    f"Request ID: {msg.get('request_id', 'N/A')}  |  Source Mode: {msg.get('source_mode', 'Unknown')}"
+                    f"Request ID: {msg.get('request_id', 'N/A')}  |  "
+                    f"Source: {msg.get('source', 'unknown')} ({msg.get('source_mode', 'Unknown')})"
                 )
-            st.markdown(msg["content"])
+            if msg.get("source") == "error":
+                st.error(msg["content"])
+            else:
+                st.markdown(msg["content"])
 
             if msg["role"] == "assistant" and "metrics" in msg:
+                render_citations(msg.get("citations", []))
                 render_telemetry_strip(msg["metrics"], confidence_threshold)
                 render_trace_and_evidence(
                     msg["trace"],
@@ -518,40 +604,48 @@ with tab_chat:
 
         with st.chat_message("assistant"):
             with st.spinner("Executing LangGraph Corrective RAG workflow..."):
-                try:
-                    result = run_hr_agent(
-                        query=user_input,
-                        model_name=model_name.strip() or DEFAULT_MODEL,
-                        distance_threshold=distance_threshold,
-                        confidence_threshold=confidence_threshold,
-                        use_cache=use_cache,
-                        user_label=f"{current_user['username']} ({current_user['role']})",
-                    )
+                result = run_hr_agent(
+                    query=user_input,
+                    model_name=model_name.strip() or DEFAULT_MODEL,
+                    distance_threshold=distance_threshold,
+                    confidence_threshold=confidence_threshold,
+                    use_cache=use_cache,
+                    user_label=f"{current_user['username']} ({current_user['role']})",
+                    chunk_size=chunk_size,
+                    chunk_overlap=chunk_overlap,
+                )
 
-                    st.caption(
-                        f"Request ID: {result['request_id']}  |  Source Mode: {result['source_mode']}"
-                    )
+                st.caption(
+                    f"Request ID: {result['request_id']}  |  "
+                    f"Source: {result['source']} ({result['source_mode']})"
+                )
+                if result["source"] == "error":
+                    st.error(result["answer"])
+                else:
                     st.markdown(result["answer"])
-                    render_telemetry_strip(result["metrics"], confidence_threshold)
-                    render_trace_and_evidence(
-                        result["trace"],
-                        result["internal_chunks"],
-                        result["web_chunks"],
-                        expanded=True,
-                    )
 
-                    st.session_state.messages.append({
-                        "role": "assistant",
-                        "request_id": result["request_id"],
-                        "content": result["answer"],
-                        "trace": result["trace"],
-                        "internal_chunks": result["internal_chunks"],
-                        "web_chunks": result["web_chunks"],
-                        "source_mode": result["source_mode"],
-                        "metrics": result["metrics"],
-                    })
-                except Exception as e:
-                    st.error(f"Pipeline error: {e}")
+                render_citations(result.get("citations", []))
+                render_telemetry_strip(result["metrics"], confidence_threshold)
+                render_trace_and_evidence(
+                    result["trace"],
+                    result["internal_chunks"],
+                    result["web_chunks"],
+                    expanded=True,
+                )
+
+                st.session_state.messages.append({
+                    "role": "assistant",
+                    "request_id": result["request_id"],
+                    "query": result["query"],
+                    "content": result["answer"],
+                    "source": result["source"],
+                    "source_mode": result["source_mode"],
+                    "citations": result.get("citations", []),
+                    "trace": result["trace"],
+                    "internal_chunks": result["internal_chunks"],
+                    "web_chunks": result["web_chunks"],
+                    "metrics": result["metrics"],
+                })
 
 # ==============================================================================
 # TAB 2: GOVERNANCE & METRICS DASHBOARD (HR_ADMIN ONLY)
@@ -582,7 +676,7 @@ if tab_dashboard is not None:
             st.markdown(
                 f"**LangSmith Status:** `{ls_state}`  |  "
                 f"**Project:** `{langsmith_info['project']}`  |  "
-                f"**Endpoint:** `{langsmith_info['endpoint']}`"
+                f"**Chunking Settings:** `{chunk_size}/{chunk_overlap}`"
             )
             st.code(get_graph_mermaid(), language="mermaid")
 
@@ -600,9 +694,10 @@ if tab_dashboard is not None:
 
             st.markdown("**Recent Request Telemetry Log**")
             display_cols = [
-                "id", "timestamp", "user", "query", "source_mode", "cache_hit",
-                "total_latency_sec", "prompt_tokens", "cost_usd", "confidence_pct",
-                "security_score", "hallucination_status", "human_review_status",
+                "id", "timestamp", "user", "query", "source", "source_mode", "chunk_size",
+                "chunk_overlap", "cache_hit", "total_latency_sec", "prompt_tokens",
+                "cost_usd", "confidence_pct", "security_score", "hallucination_status",
+                "human_review_status",
             ]
             existing_cols = [c for c in display_cols if c in df.columns]
             st.dataframe(df[existing_cols].iloc[::-1], use_container_width=True, hide_index=True)
@@ -620,6 +715,7 @@ if tab_dashboard is not None:
                     {
                         "Query": v.get("query", ""),
                         "Model": v.get("model_name", ""),
+                        "Chunking": f"{v.get('chunk_size', DEFAULT_CHUNK_SIZE)}/{v.get('chunk_overlap', DEFAULT_CHUNK_OVERLAP)}",
                         "Reuse Hits": v.get("hit_count", 0),
                         "Created": v.get("created_at", ""),
                         "Last Hit": v.get("last_hit_at") or "Never",
@@ -666,8 +762,8 @@ if tab_dashboard is not None:
         rai_pillars = [
             (
                 "Factuality & Hallucination Control",
-                f"LangGraph 6-checkpoint RAG verification with mandatory citations and post-generation auditing. "
-                f"Groundedness pass rate: {summary['accuracy_pct']}%.",
+                f"LangGraph 6-checkpoint RAG verification with configurable chunking ({chunk_size}/{chunk_overlap}), "
+                f"mandatory citations, and post-generation auditing. Groundedness pass rate: {summary['accuracy_pct']}%.",
             ),
             (
                 "Transparency & LangSmith Tracing",
@@ -687,7 +783,7 @@ if tab_dashboard is not None:
             (
                 "Cost & Latency Optimization",
                 f"Compact JSON prompts (avg {summary['avg_prompt_tokens']} prompt tokens), context isolation, "
-                f"free OpenRouter routing, and query caching ({summary['cache_hit_rate_pct']}% hit rate).",
+                f"free OpenRouter routing, and chunk-aware query caching ({summary['cache_hit_rate_pct']}% hit rate).",
             ),
             (
                 "Authentication & Role-Based Access",

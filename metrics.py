@@ -4,6 +4,8 @@ import os
 import re
 from datetime import datetime
 
+from settings import DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE
+
 CACHE_FILE = "cache.json"
 METRICS_LOG_FILE = "metrics_log.json"
 
@@ -17,8 +19,17 @@ def _normalize_query(query: str) -> str:
     return re.sub(r"\s+", " ", cleaned)
 
 
-def make_cache_key(query: str, model_name: str, distance_threshold: float) -> str:
-    norm = f"{_normalize_query(query)}|{model_name.strip().lower()}|{round(distance_threshold, 2)}"
+def make_cache_key(
+    query: str,
+    model_name: str,
+    distance_threshold: float,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+) -> str:
+    norm = (
+        f"{_normalize_query(query)}|{model_name.strip().lower()}|"
+        f"{round(distance_threshold, 2)}|{int(chunk_size)}|{int(chunk_overlap)}"
+    )
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
@@ -38,9 +49,21 @@ def save_cache(cache_data: dict) -> None:
         json.dump(cache_data, f, indent=2)
 
 
-def lookup_cache(query: str, model_name: str, distance_threshold: float) -> dict | None:
+def lookup_cache(
+    query: str,
+    model_name: str,
+    distance_threshold: float,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+) -> dict | None:
     cache_data = load_cache()
-    key = make_cache_key(query, model_name, distance_threshold)
+    key = make_cache_key(
+        query,
+        model_name,
+        distance_threshold,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+    )
     entry = cache_data.get(key)
     if not entry:
         return None
@@ -51,16 +74,33 @@ def lookup_cache(query: str, model_name: str, distance_threshold: float) -> dict
     return entry
 
 
-def store_in_cache(query: str, model_name: str, distance_threshold: float, payload: dict) -> None:
+def store_in_cache(
+    query: str,
+    model_name: str,
+    distance_threshold: float,
+    payload: dict,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+) -> None:
     cache_data = load_cache()
-    key = make_cache_key(query, model_name, distance_threshold)
+    key = make_cache_key(
+        query,
+        model_name,
+        distance_threshold,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+    )
     metrics_info = payload.get("metrics", {})
     cache_data[key] = {
         "query": query,
         "model_name": model_name,
         "distance_threshold": round(distance_threshold, 2),
+        "chunk_size": int(chunk_size),
+        "chunk_overlap": int(chunk_overlap),
         "answer": payload.get("answer", ""),
+        "source": payload.get("source", "internal_policy"),
         "source_mode": payload.get("source_mode", "Internal Policy"),
+        "citations": payload.get("citations", []),
         "internal_chunks": payload.get("internal_chunks", []),
         "web_chunks": payload.get("web_chunks", []),
         "confidence_pct": metrics_info.get("confidence_pct", 90),

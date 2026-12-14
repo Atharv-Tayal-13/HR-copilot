@@ -23,14 +23,20 @@ from metrics import (
     lookup_cache,
     store_in_cache,
 )
+from settings import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    DEFAULT_CONFIDENCE_THRESHOLD,
+    DEFAULT_DISTANCE_THRESHOLD,
+    DEFAULT_MODEL,
+    ChunkingConfigError,
+    resolve_chunking_settings,
+)
 
 load_dotenv(override=True)
 
 DB_DIR = "chroma_db"
 COLLECTION_NAME = "hr_policies"
-DEFAULT_MODEL = "openrouter/free"
-DEFAULT_DISTANCE_THRESHOLD = 1.80
-DEFAULT_CONFIDENCE_THRESHOLD = 70
 
 STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
@@ -39,6 +45,13 @@ STOPWORDS = {
     "this", "to", "us", "we", "what", "when", "where", "which", "who", "will",
     "with", "you", "your",
 }
+
+GREETING_PATTERN = re.compile(
+    r"^(?:hi|hello|hey|greetings|good\s+(?:morning|afternoon|evening)|"
+    r"howdy|hola|namaste|thanks|thank\s+you|bye|goodbye)"
+    r"(?:\s+(?:there|team|assistant|copilot|hr|everyone|all))?[!.?\s]*$",
+    re.IGNORECASE,
+)
 
 
 # ==============================================================================
@@ -88,7 +101,7 @@ configure_langsmith()
 
 
 # ==============================================================================
-# PYDANTIC SCHEMAS & LANGGRAPH STATE DEFINITION
+# PYDANTIC SCHEMAS & LANGGRAPH STATE DEFINITION (AgentState / HRGraphState)
 # ==============================================================================
 class SufficiencyCheck(BaseModel):
     sufficient: bool
@@ -103,20 +116,24 @@ class GroundednessCheck(BaseModel):
 
 
 class HRGraphState(TypedDict, total=False):
-    # Inputs
+    # Inputs & active configuration
     query: str
     model_name: str
     distance_threshold: float
     confidence_threshold: int
+    chunk_size: int
+    chunk_overlap: int
+    config_warnings: list[str]
     use_cache: bool
     user_label: str
     start_time: float
 
-    # Checkpoint 1: Security Gate
+    # Checkpoint 1: Security Gate & Greeting Detection
     safe_query: str
     security_score: int
     security_blocked: bool
     security_flags: list[str]
+    is_greeting: bool
 
     # Checkpoint 2: Cache
     cache_hit: bool
@@ -133,9 +150,11 @@ class HRGraphState(TypedDict, total=False):
     active_internal: list[dict]
     active_context: list[dict]
 
-    # Checkpoint 5 & 6: Generation & Hallucination Audit
+    # Checkpoint 5 & 6: Generation, Citations & Hallucination Audit
+    source: str
     source_mode: str
     answer: str
+    citations: list[dict]
     hallucination_passed: bool
     hallucination_status: str
 
@@ -145,10 +164,15 @@ class HRGraphState(TypedDict, total=False):
     trace: list[dict]
     request_id: str
     metrics: dict[str, Any]
+    error: str | None
+
+
+# Standard alias so callers referencing AgentState or HRGraphState work seamlessly
+AgentState = HRGraphState
 
 
 # ==============================================================================
-# LLM HELPER & TOKEN UTILITIES
+# LLM HELPER, CITATION EXTRACTOR & TOKEN UTILITIES
 # ==============================================================================
 def get_llm(model_name: str = DEFAULT_MODEL) -> ChatOpenAI:
     """Create a LangChain ChatOpenAI client pointing to OpenRouter (auto-traced in LangSmith)."""
@@ -209,11 +233,60 @@ def format_evidence_blocks(internal_chunks: list[dict], web_chunks: list[dict]) 
     return "\n\n---\n\n".join(blocks)
 
 
+def extract_citations(internal_chunks: list[dict], web_chunks: list[dict]) -> list[dict]:
+    """Build deduplicated, structured citation entries for API/UI contracts."""
+    citations: list[dict] = []
+    seen: set[str] = set()
+
+    for c in internal_chunks:
+        label = f"[{c['source']}, Page {c['page']}]"
+        if label not in seen:
+            seen.add(label)
+            citations.append({
+                "type": "internal",
+                "source": c["source"],
+                "page": c["page"],
+                "label": label,
+            })
+
+    for w in web_chunks:
+        url = w.get("url", "")
+        title = w.get("title", "Web Result")
+        label = f"[Web: {url}]" if url else f"[Web: {title}]"
+        if label not in seen:
+            seen.add(label)
+            citations.append({
+                "type": "web",
+                "title": title,
+                "url": url,
+                "label": label,
+            })
+
+    return citations
+
+
+def is_greeting_query(query: str) -> bool:
+    """Detect simple conversational greetings so they bypass RAG without fabricating HR rules."""
+    return bool(GREETING_PATTERN.match((query or "").strip()))
+
+
 def _tokenize(text: str) -> list[str]:
     return [
         t for t in re.findall(r"[a-z0-9]+", text.lower())
         if t not in STOPWORDS and len(t) > 1
     ]
+
+
+def _sanitize_error_message(raw_error: Exception | str) -> str:
+    """Strip potential secrets or keys before logging or returning an error message."""
+    text = str(raw_error)
+    cleaned, _ = scan_output_safety(text)
+    cleaned = re.sub(
+        r"\b(?:sk-[A-Za-z0-9_-]{8,}|lsv2_[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]+)\b",
+        "[REDACTED_SECRET]",
+        cleaned,
+    )
+    return cleaned[:240]
 
 
 # ==============================================================================
@@ -286,6 +359,8 @@ def retrieve_internal(
             "page": meta["page"],
             "distance": round(vec_dist.get(cid, max_distance), 3),
             "rrf_score": round(rrf_score, 4),
+            "chunk_size": meta.get("chunk_size", DEFAULT_CHUNK_SIZE),
+            "chunk_overlap": meta.get("chunk_overlap", DEFAULT_CHUNK_OVERLAP),
         })
 
     relevant_chunks.sort(key=lambda x: x["rrf_score"], reverse=True)
@@ -307,11 +382,11 @@ def web_search(query: str, max_results: int = 3) -> list[dict]:
             if r.get("body")
         ]
     except Exception as e:
-        return [{"title": "Web Search Error", "url": "", "text": f"Search failed: {e}"}]
+        return [{"title": "Search Error", "url": "", "text": f"Search failed: {_sanitize_error_message(e)}"}]
 
 
 # ==============================================================================
-# LANGGRAPH NODES (6-Checkpoint Corrective RAG Workflow)
+# LANGGRAPH NODES (6-Checkpoint Corrective RAG Workflow + Greeting Fast Path)
 # ==============================================================================
 def node_security_gate(state: HRGraphState) -> dict:
     """Checkpoint 1: Prompt-injection blocker & local PII redaction."""
@@ -320,7 +395,6 @@ def node_security_gate(state: HRGraphState) -> dict:
     trace = list(state.get("trace", []))
 
     if sec["blocked"]:
-        status = "Blocked"
         details = "; ".join(sec["flags"])
         answer = (
             "Security Policy Notice: This request was blocked by the AI Safety Gate "
@@ -328,7 +402,7 @@ def node_security_gate(state: HRGraphState) -> dict:
         )
         trace.append({
             "step": "1. Security & Safety Gate [LangGraph]",
-            "status": status,
+            "status": "Blocked",
             "time_sec": round(time.time() - t0, 3),
             "details": f"Score {sec['security_score']}/100. {details}",
         })
@@ -337,13 +411,17 @@ def node_security_gate(state: HRGraphState) -> dict:
             "security_score": sec["security_score"],
             "security_blocked": True,
             "security_flags": sec["flags"],
+            "is_greeting": False,
+            "source": "blocked",
             "source_mode": "Blocked by Security Gate",
             "answer": answer,
+            "citations": [],
             "hallucination_passed": True,
             "hallucination_status": "Blocked Pre-LLM",
             "trace": trace,
         }
 
+    greeting_hit = is_greeting_query(sec["sanitized_query"])
     status = "Sanitized" if sec["pii_found"] else "Passed"
     details = (
         f"Score {sec['security_score']}/100. "
@@ -360,35 +438,78 @@ def node_security_gate(state: HRGraphState) -> dict:
         "security_score": sec["security_score"],
         "security_blocked": False,
         "security_flags": sec["flags"],
+        "is_greeting": greeting_hit,
+        "trace": trace,
+    }
+
+
+def node_greeting_handler(state: HRGraphState) -> dict:
+    """Fast path for conversational greetings—no retrieval, no LLM cost, no fabricated policy."""
+    t0 = time.time()
+    trace = list(state.get("trace", []))
+    trace.append({
+        "step": "1b. Greeting Fast Path [LangGraph]",
+        "status": "Completed",
+        "time_sec": round(time.time() - t0, 3),
+        "details": (
+            f"Conversational greeting handled directly without policy lookup "
+            f"(active chunking settings: {state.get('chunk_size', DEFAULT_CHUNK_SIZE)}/"
+            f"{state.get('chunk_overlap', DEFAULT_CHUNK_OVERLAP)})."
+        ),
+    })
+    answer = (
+        "Hello! I am the Enterprise HR Policy Assistant. Ask me any question about internal HR "
+        "policies (leave, work-from-home, health insurance, stipends, or notice periods) or public "
+        "labor regulations, and I will provide a cited, verified response."
+    )
+    return {
+        "source": "greeting",
+        "source_mode": "Greeting",
+        "answer": answer,
+        "citations": [],
+        "hallucination_passed": True,
+        "hallucination_status": "Skipped (Greeting)",
         "trace": trace,
     }
 
 
 def node_cache_lookup(state: HRGraphState) -> dict:
-    """Checkpoint 2: Local query cache check for sub-second $0 reuse."""
+    """Checkpoint 2: Local query cache check scoped by active chunk_size and chunk_overlap."""
     t0 = time.time()
     trace = list(state.get("trace", []))
+    c_size = state.get("chunk_size", DEFAULT_CHUNK_SIZE)
+    c_overlap = state.get("chunk_overlap", DEFAULT_CHUNK_OVERLAP)
 
     if state.get("use_cache", True):
         hit = lookup_cache(
             state["safe_query"],
             state["model_name"],
             state["distance_threshold"],
+            chunk_size=c_size,
+            chunk_overlap=c_overlap,
         )
         if hit is not None:
+            cached_internal = hit.get("internal_chunks", [])
+            cached_web = hit.get("web_chunks", [])
+            cached_citations = hit.get("citations") or extract_citations(cached_internal, cached_web)
             trace.append({
                 "step": "2. Query Cache Lookup [LangGraph]",
                 "status": "Cache Hit",
                 "time_sec": round(time.time() - t0, 3),
-                "details": f"Reused verified cached answer (reuse hits: {hit.get('hit_count', 1)}).",
+                "details": (
+                    f"Reused verified cached answer (reuse hits: {hit.get('hit_count', 1)}, "
+                    f"chunking: {c_size}/{c_overlap})."
+                ),
             })
             return {
                 "cache_hit": True,
                 "cached_entry": hit,
                 "answer": hit["answer"],
+                "source": "cache",
                 "source_mode": f"Cached ({hit.get('source_mode', 'Internal Policy')})",
-                "internal_chunks": hit.get("internal_chunks", []),
-                "web_chunks": hit.get("web_chunks", []),
+                "internal_chunks": cached_internal,
+                "web_chunks": cached_web,
+                "citations": cached_citations,
                 "hallucination_passed": True,
                 "hallucination_status": "Passed (Cached)",
                 "trace": trace,
@@ -398,7 +519,7 @@ def node_cache_lookup(state: HRGraphState) -> dict:
         "step": "2. Query Cache Lookup [LangGraph]",
         "status": "Cache Miss" if state.get("use_cache", True) else "Disabled",
         "time_sec": round(time.time() - t0, 3),
-        "details": "Proceeding to Hybrid Policy Retrieval.",
+        "details": f"Proceeding to Hybrid Policy Retrieval (active chunking: {c_size}/{c_overlap}).",
     })
     return {"cache_hit": False, "cached_entry": None, "trace": trace}
 
@@ -411,6 +532,8 @@ def node_hybrid_retrieve(state: HRGraphState) -> dict:
         top_k=3,
         max_distance=state["distance_threshold"],
     )
+    c_size = state.get("chunk_size", DEFAULT_CHUNK_SIZE)
+    c_overlap = state.get("chunk_overlap", DEFAULT_CHUNK_OVERLAP)
     trace = list(state.get("trace", []))
     trace.append({
         "step": "3. Hybrid Policy Retrieval (BM25 + Vectors) [LangGraph]",
@@ -418,7 +541,8 @@ def node_hybrid_retrieve(state: HRGraphState) -> dict:
         "time_sec": round(time.time() - t0, 2),
         "details": (
             f"Fused BM25 keyword and ChromaDB vector results "
-            f"(top {len(chunks)} chunk(s), cutoff <= {state['distance_threshold']})."
+            f"(top {len(chunks)} chunk(s), cutoff <= {state['distance_threshold']}, "
+            f"chunking={c_size}/{c_overlap})."
         ),
     })
     return {"internal_chunks": chunks, "trace": trace}
@@ -488,17 +612,19 @@ def node_web_fallback(state: HRGraphState) -> dict:
     """Checkpoint 4b: DuckDuckGo external search with context isolation."""
     t0 = time.time()
     web_chunks = web_search(state["safe_query"], max_results=3)
+    # Filter out search error placeholders if search failed completely
+    usable_web = [w for w in web_chunks if w.get("url") or w.get("title") != "Search Error"]
     trace = list(state.get("trace", []))
     trace.append({
         "step": "4b. External Web Search [LangGraph]",
-        "status": "Triggered",
+        "status": "Triggered" if usable_web else "Failed",
         "time_sec": round(time.time() - t0, 2),
-        "details": f"Fetched {len(web_chunks)} external web result(s) via DuckDuckGo (context isolated).",
+        "details": f"Fetched {len(usable_web)} external web result(s) via DuckDuckGo (context isolated).",
     })
     return {
-        "web_chunks": web_chunks,
+        "web_chunks": usable_web,
         "active_internal": [],
-        "active_context": web_chunks,
+        "active_context": usable_web,
         "trace": trace,
     }
 
@@ -549,8 +675,10 @@ def node_abstain_no_evidence(state: HRGraphState) -> dict:
         "and logged this request for the Human HR Review Queue."
     )
     return {
+        "source": "abstained",
         "source_mode": "Abstained (No Policy Coverage)",
         "answer": answer,
+        "citations": [],
         "hallucination_passed": True,
         "hallucination_status": "Abstained Safely",
         "trace": trace,
@@ -564,7 +692,14 @@ def node_generate_answer(state: HRGraphState) -> dict:
     active_internal = state.get("active_internal", [])
     web_chunks = state.get("web_chunks", [])
     combined_context = format_evidence_blocks(active_internal, web_chunks)
-    source_mode = "Internal Policy" if state.get("sufficient") else "External Web Fallback"
+    citations = extract_citations(active_internal, web_chunks)
+
+    if state.get("sufficient"):
+        source = "internal_policy"
+        source_mode = "Internal Policy"
+    else:
+        source = "web_fallback"
+        source_mode = "External Web Fallback"
 
     prompt = (
         "Answer the employee's question using ONLY the context below.\n\n"
@@ -595,8 +730,10 @@ def node_generate_answer(state: HRGraphState) -> dict:
     })
 
     return {
+        "source": source,
         "source_mode": source_mode,
         "answer": answer,
+        "citations": citations,
         "prompt_tokens": state.get("prompt_tokens", 0) + p_tok,
         "completion_tokens": state.get("completion_tokens", 0) + c_tok,
         "trace": trace,
@@ -647,6 +784,7 @@ def node_hallucination_audit(state: HRGraphState) -> dict:
         hal_status = "Passed"
         details = audit.reason + (f" | {'; '.join(out_warnings)}" if out_warnings else "")
         final_answer = cleaned_answer
+        final_citations = state.get("citations", [])
     else:
         hal_passed = False
         hal_status = "Flagged & Blocked"
@@ -656,6 +794,7 @@ def node_hallucination_audit(state: HRGraphState) -> dict:
             "strictly verified against the retrieved HR documents or web sources. "
             "It has been withheld and queued for Human HR Review."
         )
+        final_citations = []
 
     trace.append({
         "step": "6. Hallucination & Output Safety Audit [LangGraph]",
@@ -666,6 +805,7 @@ def node_hallucination_audit(state: HRGraphState) -> dict:
 
     return {
         "answer": final_answer,
+        "citations": final_citations,
         "hallucination_passed": hal_passed,
         "hallucination_status": hal_status,
         "prompt_tokens": state.get("prompt_tokens", 0) + p_tok,
@@ -678,11 +818,13 @@ def _compute_confidence(state: HRGraphState) -> int:
     """Transparent 0-100% confidence score derived from match closeness, audit, and security."""
     if state.get("security_blocked"):
         return 0
+    if state.get("is_greeting"):
+        return 99
     if state.get("cache_hit") and state.get("cached_entry"):
         return int(state["cached_entry"].get("confidence_pct", 92))
     if not state.get("hallucination_passed", True):
         return 25
-    if state.get("source_mode", "").startswith("Abstained"):
+    if state.get("source") == "abstained" or state.get("source_mode", "").startswith("Abstained"):
         return 45
 
     if state.get("sufficient") and state.get("active_internal"):
@@ -704,6 +846,8 @@ def node_finalize_and_log(state: HRGraphState) -> dict:
     total_latency = round(time.time() - state["start_time"], 3)
     p_tok = state.get("prompt_tokens", 0)
     c_tok = state.get("completion_tokens", 0)
+    c_size = state.get("chunk_size", DEFAULT_CHUNK_SIZE)
+    c_overlap = state.get("chunk_overlap", DEFAULT_CHUNK_OVERLAP)
 
     if state.get("cache_hit") and state.get("cached_entry"):
         saved_p = int(state["cached_entry"].get("saved_prompt_tokens", 250))
@@ -719,16 +863,19 @@ def node_finalize_and_log(state: HRGraphState) -> dict:
         or not state.get("hallucination_passed", True)
         or confidence_pct < state["confidence_threshold"]
         or state.get("security_score", 100) < 80
-        or state.get("source_mode", "").startswith("Abstained")
+        or state.get("source") == "abstained"
     )
     review_status = "Pending Review" if needs_review else "Auto-Approved"
 
     req_id = append_request_log({
-        "query": state["query"],
+        "query": state.get("safe_query", state["query"]),
         "answer": state["answer"],
         "model": state["model_name"],
         "user": state.get("user_label", "anonymous"),
+        "source": state.get("source", "unknown"),
         "source_mode": state.get("source_mode", "Unknown"),
+        "chunk_size": c_size,
+        "chunk_overlap": c_overlap,
         "cache_hit": state.get("cache_hit", False),
         "total_latency_sec": total_latency,
         "prompt_tokens": p_tok,
@@ -756,13 +903,16 @@ def node_finalize_and_log(state: HRGraphState) -> dict:
         "hallucination_status": state.get("hallucination_status", "Passed"),
         "needs_human_review": needs_review,
         "cache_hit": state.get("cache_hit", False),
+        "chunk_size": c_size,
+        "chunk_overlap": c_overlap,
         "langsmith_enabled": get_langsmith_status()["enabled"],
     }
 
-    # Cache only fresh, high-confidence, grounded, safe answers
+    # Cache only fresh, high-confidence, grounded, safe policy/web answers (never greetings/errors)
     if (
         state.get("use_cache", True)
         and not state.get("cache_hit", False)
+        and not state.get("is_greeting", False)
         and not needs_review
         and state.get("hallucination_passed", False)
         and state.get("security_score", 100) >= 80
@@ -773,11 +923,15 @@ def node_finalize_and_log(state: HRGraphState) -> dict:
             state["distance_threshold"],
             {
                 "answer": state["answer"],
+                "source": state.get("source", "internal_policy"),
                 "source_mode": state.get("source_mode", "Internal Policy"),
+                "citations": state.get("citations", []),
                 "internal_chunks": state.get("internal_chunks", []),
                 "web_chunks": state.get("web_chunks", []),
                 "metrics": metrics_payload,
             },
+            chunk_size=c_size,
+            chunk_overlap=c_overlap,
         )
 
     return {"request_id": req_id, "metrics": metrics_payload}
@@ -787,7 +941,11 @@ def node_finalize_and_log(state: HRGraphState) -> dict:
 # CONDITIONAL ROUTING FUNCTIONS & COMPILED LANGGRAPH WORKFLOW
 # ==============================================================================
 def route_after_security(state: HRGraphState) -> str:
-    return "blocked" if state.get("security_blocked") else "safe"
+    if state.get("security_blocked"):
+        return "blocked"
+    if state.get("is_greeting"):
+        return "greeting"
+    return "safe"
 
 
 def route_after_cache(state: HRGraphState) -> str:
@@ -811,10 +969,11 @@ def route_after_skip_web(state: HRGraphState) -> str:
 
 
 def build_hr_graph():
-    """Compile the stateful 6-checkpoint Corrective RAG LangGraph with MemorySaver."""
+    """Compile the stateful Corrective RAG LangGraph with greeting fast-path & MemorySaver."""
     builder = StateGraph(HRGraphState)
 
     builder.add_node("security_gate", node_security_gate)
+    builder.add_node("greeting_handler", node_greeting_handler)
     builder.add_node("cache_lookup", node_cache_lookup)
     builder.add_node("hybrid_retrieve", node_hybrid_retrieve)
     builder.add_node("sufficiency_router", node_sufficiency_router)
@@ -829,8 +988,13 @@ def build_hr_graph():
     builder.add_conditional_edges(
         "security_gate",
         route_after_security,
-        {"blocked": "finalize_and_log", "safe": "cache_lookup"},
+        {
+            "blocked": "finalize_and_log",
+            "greeting": "greeting_handler",
+            "safe": "cache_lookup",
+        },
     )
+    builder.add_edge("greeting_handler", "finalize_and_log")
     builder.add_conditional_edges(
         "cache_lookup",
         route_after_cache,
@@ -872,7 +1036,95 @@ def get_graph_mermaid() -> str:
     try:
         return HR_GRAPH.get_graph().draw_mermaid()
     except Exception:
-        return "graph TD\n  START --> security_gate --> cache_lookup --> hybrid_retrieve --> sufficiency_router --> generate_answer --> hallucination_audit --> finalize_and_log --> END"
+        return (
+            "graph TD\n"
+            "  START --> security_gate --> cache_lookup --> hybrid_retrieve "
+            "--> sufficiency_router --> generate_answer --> hallucination_audit "
+            "--> finalize_and_log --> END"
+        )
+
+
+def _build_error_response(
+    query: str,
+    safe_reason: str,
+    start_time: float,
+    model_name: str,
+    confidence_threshold: int,
+    user_label: str,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    step_name: str = "0. Configuration / Runtime Guard [LangGraph]",
+) -> dict:
+    """Return a clean, secret-free failure payload preserving all API contract fields."""
+    latency = round(time.time() - start_time, 3)
+    sanitized_query = scan_input_security(query or "")["sanitized_query"]
+    safe_detail = _sanitize_error_message(safe_reason)
+
+    trace = [{
+        "step": step_name,
+        "status": "Failed",
+        "time_sec": latency,
+        "details": safe_detail,
+    }]
+    answer = (
+        "Unable to process this request safely due to a configuration or service error. "
+        "No HR policy information has been guessed. Please verify your settings or contact an HR Administrator."
+    )
+
+    req_id = append_request_log({
+        "query": sanitized_query,
+        "answer": answer,
+        "model": model_name,
+        "user": user_label,
+        "source": "error",
+        "source_mode": "Error (Safe Failure)",
+        "chunk_size": chunk_size,
+        "chunk_overlap": chunk_overlap,
+        "cache_hit": False,
+        "total_latency_sec": latency,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cost_usd": 0.0,
+        "baseline_cost_usd": 0.0,
+        "security_score": 100,
+        "security_blocked": False,
+        "confidence_pct": 0,
+        "confidence_threshold": confidence_threshold,
+        "hallucination_passed": True,
+        "hallucination_status": "Skipped (Error)",
+        "human_review_status": "Pending Review",
+        "reviewer_notes": safe_detail,
+    })
+
+    return {
+        "request_id": req_id,
+        "query": sanitized_query,
+        "answer": answer,
+        "source": "error",
+        "source_mode": "Error (Safe Failure)",
+        "citations": [],
+        "trace": trace,
+        "internal_chunks": [],
+        "web_chunks": [],
+        "chunk_size": chunk_size,
+        "chunk_overlap": chunk_overlap,
+        "error": safe_detail,
+        "metrics": {
+            "latency_sec": latency,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cost_usd": 0.0,
+            "baseline_cost_usd": 0.0,
+            "security_score": 100,
+            "confidence_pct": 0,
+            "hallucination_status": "Skipped (Error)",
+            "needs_human_review": True,
+            "cache_hit": False,
+            "chunk_size": chunk_size,
+            "chunk_overlap": chunk_overlap,
+            "langsmith_enabled": get_langsmith_status()["enabled"],
+        },
+    }
 
 
 @traceable(name="hr_copilot_run", run_type="chain")
@@ -883,49 +1135,106 @@ def run_hr_agent(
     confidence_threshold: int = DEFAULT_CONFIDENCE_THRESHOLD,
     use_cache: bool = True,
     user_label: str = "employee",
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
 ) -> dict:
-    """Execute the compiled LangGraph Corrective RAG pipeline with LangSmith tracing."""
+    """Execute the compiled LangGraph Corrective RAG pipeline with validated chunking settings."""
+    start_time = time.time()
     configure_langsmith()
-    thread_id = f"hr-{uuid.uuid4().hex[:10]}"
 
+    if not isinstance(query, str) or not query.strip():
+        return _build_error_response(
+            query=str(query or ""),
+            safe_reason="Query must be a non-empty string.",
+            start_time=start_time,
+            model_name=model_name,
+            confidence_threshold=confidence_threshold,
+            user_label=user_label,
+            step_name="0. Input Validation [LangGraph]",
+        )
+
+    try:
+        resolved_size, resolved_overlap, cfg_warnings = resolve_chunking_settings(
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            fallback_on_invalid=False,
+        )
+    except ChunkingConfigError as exc:
+        return _build_error_response(
+            query=query,
+            safe_reason=str(exc),
+            start_time=start_time,
+            model_name=model_name,
+            confidence_threshold=confidence_threshold,
+            user_label=user_label,
+            step_name="0. Chunking Settings Validation [LangGraph]",
+        )
+
+    thread_id = f"hr-{uuid.uuid4().hex[:10]}"
     initial_state: HRGraphState = {
         "query": query,
         "model_name": model_name,
         "distance_threshold": distance_threshold,
         "confidence_threshold": confidence_threshold,
+        "chunk_size": resolved_size,
+        "chunk_overlap": resolved_overlap,
+        "config_warnings": cfg_warnings,
         "use_cache": use_cache,
         "user_label": user_label,
-        "start_time": time.time(),
+        "start_time": start_time,
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "internal_chunks": [],
         "web_chunks": [],
         "active_internal": [],
         "active_context": [],
+        "citations": [],
         "trace": [],
+        "error": None,
     }
 
-    final_state = HR_GRAPH.invoke(
-        initial_state,
-        config={
-            "configurable": {"thread_id": thread_id},
-            "run_name": "HR_Copilot_LangGraph_CRAG",
-            "tags": ["hr-copilot", "langgraph", "hybrid-rag", "responsible-ai"],
-            "metadata": {
-                "model_name": model_name,
-                "user": user_label,
-                "distance_threshold": distance_threshold,
-                "confidence_threshold": confidence_threshold,
+    try:
+        final_state = HR_GRAPH.invoke(
+            initial_state,
+            config={
+                "configurable": {"thread_id": thread_id},
+                "run_name": "HR_Copilot_LangGraph_CRAG",
+                "tags": ["hr-copilot", "langgraph", "hybrid-rag", "responsible-ai"],
+                "metadata": {
+                    "model_name": model_name,
+                    "user": user_label,
+                    "distance_threshold": distance_threshold,
+                    "confidence_threshold": confidence_threshold,
+                    "chunk_size": resolved_size,
+                    "chunk_overlap": resolved_overlap,
+                },
             },
-        },
-    )
+        )
+    except Exception as exc:
+        return _build_error_response(
+            query=query,
+            safe_reason=f"Pipeline execution error: {exc}",
+            start_time=start_time,
+            model_name=model_name,
+            confidence_threshold=confidence_threshold,
+            user_label=user_label,
+            chunk_size=resolved_size,
+            chunk_overlap=resolved_overlap,
+            step_name="Runtime Execution Guard [LangGraph]",
+        )
 
     return {
         "request_id": final_state["request_id"],
+        "query": final_state.get("safe_query", query),
         "answer": final_state["answer"],
+        "source": final_state.get("source", "unknown"),
+        "source_mode": final_state.get("source_mode", "Unknown"),
+        "citations": final_state.get("citations", []),
         "trace": final_state["trace"],
         "internal_chunks": final_state.get("internal_chunks", []),
         "web_chunks": final_state.get("web_chunks", []),
-        "source_mode": final_state.get("source_mode", "Unknown"),
+        "chunk_size": resolved_size,
+        "chunk_overlap": resolved_overlap,
+        "error": None,
         "metrics": final_state["metrics"],
     }

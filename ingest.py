@@ -2,25 +2,58 @@ import os
 import chromadb
 from pypdf import PdfReader
 
+from settings import (
+    DEFAULT_CHUNK_OVERLAP,
+    DEFAULT_CHUNK_SIZE,
+    ChunkingConfigError,
+    resolve_chunking_settings,
+)
+
 DATA_DIR = "data"
 DB_DIR = "chroma_db"
 COLLECTION_NAME = "hr_policies"
 
 
-def chunk_text(text: str, chunk_size: int = 550, overlap: int = 80) -> list[str]:
-    """Split text by policy paragraph first to avoid diluting topic embeddings."""
-    chunks = []
+def chunk_text(
+    text: str,
+    chunk_size: int | None = None,
+    overlap: int | None = None,
+) -> list[str]:
+    """
+    Split text by policy paragraph first to avoid diluting topic embeddings.
+
+    Chunk size and overlap are read from application settings (defaults: 900 / 120)
+    whenever omitted, and strictly validated to prevent invalid bounds or infinite loops.
+    """
+    if not isinstance(text, str):
+        raise ChunkingConfigError("Input text must be a string.")
+
+    resolved_size, resolved_overlap, _ = resolve_chunking_settings(
+        chunk_size=chunk_size,
+        chunk_overlap=overlap,
+        fallback_on_invalid=False,
+    )
+
+    if not text.strip():
+        return []
+
+    step = resolved_size - resolved_overlap
+    chunks: list[str] = []
     paragraphs = [p.strip() for p in text.replace("\r\n", "\n").split("\n\n") if p.strip()]
     for para in paragraphs:
-        if len(para) <= chunk_size:
+        if len(para) <= resolved_size:
             chunks.append(para)
         else:
             start = 0
-            while start < len(para):
-                piece = para[start : start + chunk_size].strip()
+            para_len = len(para)
+            while start < para_len:
+                end = min(start + resolved_size, para_len)
+                piece = para[start:end].strip()
                 if piece:
                     chunks.append(piece)
-                start += chunk_size - overlap
+                if end >= para_len:
+                    break
+                start += step
     return chunks
 
 
@@ -52,9 +85,22 @@ def load_documents(data_dir: str = DATA_DIR) -> list[dict]:
     return docs
 
 
-def ingest_documents(reset_db: bool = False) -> int:
-    """Parse, paragraph-chunk, and index HR policies into local ChromaDB."""
-    client = chromadb.PersistentClient(path=DB_DIR)
+def ingest_documents(
+    reset_db: bool = False,
+    data_dir: str = DATA_DIR,
+    db_dir: str = DB_DIR,
+    chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
+) -> int:
+    """Parse, paragraph-chunk (using validated settings), and index HR policies into ChromaDB."""
+    # Validate chunking settings BEFORE touching/resetting the vector store
+    resolved_size, resolved_overlap, _ = resolve_chunking_settings(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        fallback_on_invalid=False,
+    )
+
+    client = chromadb.PersistentClient(path=db_dir)
     if reset_db:
         try:
             client.delete_collection(name=COLLECTION_NAME)
@@ -62,15 +108,24 @@ def ingest_documents(reset_db: bool = False) -> int:
             pass
 
     collection = client.get_or_create_collection(name=COLLECTION_NAME)
-    raw_docs = load_documents()
+    raw_docs = load_documents(data_dir=data_dir)
 
     ids, documents, metadatas = [], [], []
     for doc in raw_docs:
-        chunks = chunk_text(doc["text"])
+        chunks = chunk_text(
+            doc["text"],
+            chunk_size=resolved_size,
+            overlap=resolved_overlap,
+        )
         for idx, chunk in enumerate(chunks):
             ids.append(f"{doc['source']}_p{doc['page']}_c{idx}")
             documents.append(chunk)
-            metadatas.append({"source": doc["source"], "page": doc["page"]})
+            metadatas.append({
+                "source": doc["source"],
+                "page": doc["page"],
+                "chunk_size": resolved_size,
+                "chunk_overlap": resolved_overlap,
+            })
 
     if documents:
         collection.upsert(ids=ids, documents=documents, metadatas=metadatas)
@@ -79,5 +134,9 @@ def ingest_documents(reset_db: bool = False) -> int:
 
 
 if __name__ == "__main__":
-    total = ingest_documents(reset_db=True)
-    print(f"Successfully indexed {total} policy chunks into '{DB_DIR}'.")
+    size, overlap, _ = resolve_chunking_settings(fallback_on_invalid=False)
+    total = ingest_documents(reset_db=True, chunk_size=size, chunk_overlap=overlap)
+    print(
+        f"Successfully indexed {total} policy chunks into '{DB_DIR}' "
+        f"(chunk_size={size}, chunk_overlap={overlap})."
+    )
